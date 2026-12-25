@@ -18,7 +18,7 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -31,19 +31,58 @@ jobs:
           rustup default 1.98.1
           rustc --version
 
-      # `apps/larp/build.rs` compiles the replacement shaders with `dxc`. Point
-      # `DXC` at the newest one in the installed Windows Kits (fall back to the
-      # one on PATH).
-      - name: Locate dxc
+      # `apps/larp/build.rs` compiles the replacement shaders with `dxc`.
+      # First use the newest one in the installed Windows Kits; if the runner
+      # image ships no dxc, download Microsoft's standalone DirectXShaderCompiler.
+      - name: Provide dxc
         shell: pwsh
         run: |
-          $dxc = Get-ChildItem "$env:ProgramFiles(x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
-                 Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $dxc) { $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue }
-          if (-not $dxc) { Write-Error "dxc.exe not found; install the Windows SDK"; exit 1 }
-          $path = if ($dxc -is [System.Management.Automation.ApplicationInfo]) { $dxc.Source } else { $dxc.FullName }
-          "DXC=$path" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "DXC=$path"
+          $ErrorActionPreference = 'Stop'
+          $pfx86 = ${env:ProgramFiles(x86)}
+          $binRoot = Join-Path $pfx86 'Windows Kits\10\bin'
+          $dxc = $null
+          if (Test-Path $binRoot) {
+            $dxc = Get-ChildItem -LiteralPath $binRoot -Directory -ErrorAction SilentlyContinue |
+                   Sort-Object Name -Descending |
+                   ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+                   Where-Object { Test-Path $_ } |
+                   Select-Object -First 1
+          }
+          if ($dxc) {
+            Write-Host "Using Windows Kits dxc: $dxc"
+          } else {
+            Write-Host "No dxc in Windows Kits; downloading standalone DirectXShaderCompiler."
+            $dir = Join-Path $env:GITHUB_WORKSPACE '.dxc'
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $zip = Join-Path $dir 'dxc.zip'
+            $url = 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2407/dxc_2024_07_31.zip'
+            # Try a few mirrors if the direct GitHub download is blocked.
+            $urls = @(
+              $url,
+              "https://gh-proxy.com/$url",
+              "https://ghfast.top/$url"
+            )
+            $ok = $false
+            foreach ($u in $urls) {
+              try {
+                Write-Host "Downloading $u"
+                Invoke-WebRequest -Uri $u -OutFile $zip -UseBasicParsing
+                if ((Test-Path $zip) -and ((Get-Item $zip).Length -gt 1000000)) { $ok = $true; break }
+              } catch { Write-Host "failed: $($_.Exception.Message)" }
+            }
+            if (-not $ok) { throw 'Could not download dxc from any source.' }
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+            $candidate = Join-Path $dir 'bin\x64\dxc.exe'
+            if (-not (Test-Path $candidate)) {
+              $candidate = (Get-ChildItem -LiteralPath $dir -Recurse -Filter dxc.exe |
+                            Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1).FullName
+            }
+            if (-not (Test-Path $candidate)) { throw 'dxc.exe not found after extraction.' }
+            $dxc = $candidate
+            Write-Host "Using downloaded dxc: $dxc"
+          }
+          & $dxc --version
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -51,11 +90,13 @@ jobs:
       # Verification that is safe to skip: the native rewriter / ud2 tests.
       - name: Tests (non-blocking)
         continue-on-error: true
+        shell: pwsh
         run: |
           cargo test --release -p larp-loader ud2_traps
           cargo test --release -p larp ivy_bridge_rewriter
 
       - name: Build larp.exe (ivybridge)
+        shell: pwsh
         run: cargo build --release -p larp
 
       - name: Show build id
