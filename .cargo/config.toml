@@ -1,0 +1,12 @@
+[env]
+# Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
+# layer asks for none, and on Windows their set-up loads every module's
+# symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# Build the engine itself for the oldest CPU we support: Ivy Bridge
+# (AVX1, SSE4.2, F16C, AES, POPCNT; no AVX2/FMA/BMI). This makes the
+# `cpu_guard` require nothing beyond baseline x86-64, so the binary runs
+# on Ivy Bridge while the runtime rewriter fixes up the title images.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=ivybridge"]

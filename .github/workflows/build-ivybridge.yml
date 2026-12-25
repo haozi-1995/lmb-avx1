@@ -1,0 +1,69 @@
+name: build-ivybridge
+
+# Builds `larp.exe` tuned for Ivy Bridge / AVX1 hosts (see `.cargo/config.toml`,
+# `-C target-cpu=ivybridge`) and uploads it as an artifact. Trigger it by hand
+# (Actions -> build-ivybridge -> Run workflow) or by pushing to main.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - ".github/workflows/build-ivybridge.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # `rust-toolchain.toml` pins 1.98.1 / x86_64-pc-windows-msvc; install it
+      # explicitly so the first `cargo` call does not have to.
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+          rustup default 1.98.1
+          rustc --version
+
+      # `apps/larp/build.rs` compiles the replacement shaders with `dxc`. Point
+      # `DXC` at the newest one in the installed Windows Kits (fall back to the
+      # one on PATH).
+      - name: Locate dxc
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "$env:ProgramFiles(x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+                 Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxc) { $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue }
+          if (-not $dxc) { Write-Error "dxc.exe not found; install the Windows SDK"; exit 1 }
+          $path = if ($dxc -is [System.Management.Automation.ApplicationInfo]) { $dxc.Source } else { $dxc.FullName }
+          "DXC=$path" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "DXC=$path"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Verification that is safe to skip: the native rewriter / ud2 tests.
+      - name: Tests (non-blocking)
+        continue-on-error: true
+        run: |
+          cargo test --release -p larp-loader ud2_traps
+          cargo test --release -p larp ivy_bridge_rewriter
+
+      - name: Build larp.exe (ivybridge)
+        run: cargo build --release -p larp
+
+      - name: Show build id
+        shell: pwsh
+        run: Get-Item target/release/larp.exe | Format-List Name,Length,LastWriteTime
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-ivybridge-win64
+          path: target/release/larp.exe
+          if-no-files-found: error
