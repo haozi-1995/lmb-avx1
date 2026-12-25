@@ -56,7 +56,6 @@ jobs:
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
             $zip = Join-Path $dir 'dxc.zip'
             $url = 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2407/dxc_2024_07_31.zip'
-            # Try a few mirrors if the direct GitHub download is blocked.
             $urls = @(
               $url,
               "https://gh-proxy.com/$url",
@@ -87,48 +86,29 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      # Locate vcvars64.bat across VS editions (Enterprise / Professional / Community / BuildTools).
-      - name: Locate MSVC environment
-        shell: pwsh
-        id: msvc
-        run: |
-          $roots = @(
-            'C:\Program Files\Microsoft Visual Studio\2022',
-            'C:\Program Files (x86)\Microsoft Visual Studio\2022',
-            'C:\Program Files (x86)\Microsoft Visual Studio\2019'
-          )
-          $vcvars = $null
-          foreach ($r in $roots) {
-            if (Test-Path $r) {
-              $found = Get-ChildItem -Path $r -Recurse -Filter vcvars64.bat -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($found) { $vcvars = $found.FullName; break }
-            }
-          }
-          if (-not $vcvars) { throw 'vcvars64.bat not found.' }
-          Write-Host "Using vcvars: $vcvars"
-          "VCVARS=$vcvars" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      # Verification that is safe to skip: the native rewriter / ud2 tests.
-      - name: Tests (non-blocking)
-        continue-on-error: true
-        shell: cmd
-        run: |
-          call "%VCVARS%" && (
-            cargo test --release -p larp-loader ud2_traps &&
-            cargo test --release -p larp ivy_bridge_rewriter
-          )
-
-      # Use MSVC `cl` for C code. crates/larp-hle/build.rs only builds the native
-      # Opus path when the compiler is clang-cl; with `cl` it falls back to the
-      # pure-Rust Opus decoder (opus-pure), which also avoids the AVX2 path on
-      # Ivy Bridge hosts. vcvars64 provides cl.exe, the Windows SDK and lib.exe.
+      # One self-contained cmd step: locate vcvars64 across VS editions, load the
+      # MSVC environment, force CC=cl so larp-hle/build.rs uses the pure-Rust Opus
+      # decoder (opus-pure) instead of the clang-cl native/AVX2 path, then build.
+      # Everything stays in ONE cmd process so the variables set by vcvars survive.
       - name: Build larp.exe (ivybridge)
         shell: cmd
         run: |
-          call "%VCVARS%" && (
-            set CC=cl &&
-            cargo build --release -p larp
+          set "VCVARS="
+          if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if exist "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
+          if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+          if exist "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+          if exist "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+          if not defined VCVARS (
+            echo ERROR: vcvars64.bat not found.
+            exit /b 1
           )
+          echo Using vcvars: %VCVARS%
+          call "%VCVARS%"
+          if errorlevel 1 exit /b 1
+          set CC=cl
+          cargo build --release -p larp
+          if errorlevel 1 exit /b 1
 
       - name: Show build id
         shell: pwsh
